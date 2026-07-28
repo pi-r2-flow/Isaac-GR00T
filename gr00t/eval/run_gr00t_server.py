@@ -22,6 +22,7 @@ import sys
 
 from gr00t.data.embodiment_tags import EmbodimentTag
 from gr00t.data.types import ModalityConfig
+from gr00t.policy.decoupled_policy import DecoupledGr00tPolicy
 from gr00t.policy.gr00t_policy import Gr00tPolicy
 from gr00t.policy.replay_policy import ReplayPolicy
 from gr00t.policy.server_client import PolicyServer
@@ -68,6 +69,10 @@ class ServerConfig:
     use_sim_policy_wrapper: bool = False
     """Whether to use the sim policy wrapper"""
 
+    decoupled: bool = False
+    """Expose decoupled VLM/DiT endpoints (update_vlm_cache + get_action_chunk_cached).
+    The legacy get_action endpoint still works. Has no effect with --dataset-path."""
+
 
 def main(config: ServerConfig):
     config.embodiment_tag = EmbodimentTag.resolve(config.embodiment_tag)
@@ -83,12 +88,15 @@ def main(config: ServerConfig):
         # check if the model path exists
         if config.model_path.startswith("/") and not os.path.exists(config.model_path):
             raise FileNotFoundError(f"Model path {config.model_path} does not exist")
-        policy = Gr00tPolicy(
+        policy_cls = DecoupledGr00tPolicy if config.decoupled else Gr00tPolicy
+        policy = policy_cls(
             embodiment_tag=config.embodiment_tag,
             model_path=config.model_path,
             device=config.device,
             strict=config.strict,
         )
+        if config.decoupled:
+            print("  Decoupled VLM/DiT endpoints enabled")
     elif config.dataset_path is not None:
         if config.execution_horizon is None:
             raise ValueError(
