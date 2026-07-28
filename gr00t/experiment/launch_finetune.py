@@ -91,6 +91,36 @@ if __name__ == "__main__":
     config.model.backbone_trainable_params_fp32 = True
     config.model.use_relative_action = True
 
+    # Derive action_horizon from the modality config's action delta_indices. Single
+    # source of truth — no separate --action-horizon flag. Also bumps the processor's
+    # max_action_horizon to match (gr00t/model/gr00t_n1d7/setup.py:167,197 ties them).
+    from gr00t.configs.data.embodiment_configs import MODALITY_CONFIGS
+    _mc = MODALITY_CONFIGS.get(embodiment_tag)
+    if _mc is not None and "action" in _mc and _mc["action"].delta_indices:
+        _ah = len(_mc["action"].delta_indices)
+        config.model.action_horizon = _ah
+        if hasattr(config.model, "max_action_horizon"):
+            config.model.max_action_horizon = _ah
+
+    # Streaming flow (sflow) — defaults off; mirrors diffusion_policy streaming_flow_policy.
+    config.model.streaming                    = ft_config.streaming
+    config.model.streaming_num_chunks         = ft_config.streaming_num_chunks
+    config.model.streaming_constant_weight    = ft_config.streaming_constant_weight
+    config.model.streaming_linear_weight      = ft_config.streaming_linear_weight
+    config.model.streaming_random_weight      = ft_config.streaming_random_weight
+    config.model.streaming_chunk_wise_weight  = ft_config.streaming_chunk_wise_weight
+    config.model.streaming_symmetric_j        = ft_config.streaming_symmetric_j
+    config.model.streaming_j_range_max        = ft_config.streaming_j_range_max
+    config.model.streaming_inference_j_shift  = ft_config.streaming_inference_j_shift
+    config.model.streaming_mask_clean_end     = ft_config.streaming_mask_clean_end
+    # Second-gen sflow features (variable chunk_size, train-time RTC, async-VLM image delay)
+    config.model.streaming_chunk_size_max     = ft_config.streaming_chunk_size_max
+    config.model.streaming_rtc_weight         = ft_config.streaming_rtc_weight
+    config.model.streaming_rtc_d_max          = ft_config.streaming_rtc_d_max
+    config.model.streaming_schedule_mode      = getattr(ft_config, "streaming_schedule_mode", "pir2")
+    config.model.image_delay_max              = ft_config.image_delay_max
+    config.model.image_delay_embed_dim        = ft_config.image_delay_embed_dim
+
     config.training.experiment_name = ft_config.experiment_name
     config.training.start_from_checkpoint = ft_config.base_model_path
     config.training.optim = "adamw_torch"

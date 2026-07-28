@@ -161,3 +161,64 @@ class FinetuneConfig:
     """If True, skip loading model weights from base_model_path (architecture only).
     The processor (tokenizer/config) is still loaded from base_model_path.
     Useful for CI/testing to skip the slow checkpoint shard loading."""
+
+    # --- Streaming Flow (sflow) ---
+    streaming: bool = False
+    """If True, enable streaming (per-position TEDI) flow training. Mirrors diffusion_policy's
+    streaming_flow_policy. Defaults below match the Leap sflow recipe."""
+
+    streaming_num_chunks: int = -1
+    """K for chunk-wise regime; -1 = action_horizon (chunk_size=1, per-position τ ladder).
+    Set explicitly to a positive int for coarser chunking."""
+
+    streaming_constant_weight: float = 0.2
+    streaming_linear_weight: float = 0.0
+    streaming_random_weight: float = 0.0
+    streaming_chunk_wise_weight: float = 0.8
+    """Regime mix (must sum to ~1). Default = 20% constant + 80% chunk-wise."""
+
+    streaming_symmetric_j: bool = False
+    """If True, chunk-wise random shift ranges over ±delta instead of [0, delta). Lets the
+    front chunk see τ both above and below the natural baseline. Enables inference-time
+    re-noising via streaming_inference_j_shift."""
+
+    streaming_j_range_max: int | None = None
+    """Override shift half-range in bucket units. None = noise_s/K_eff (one chunk band).
+    Used to widen the chunk-wise shift band beyond the natural K-derived width."""
+
+    streaming_inference_j_shift: int = 0
+    """Inference-time τ shift applied at _streaming_inference lazy-init. Positive → init
+    front-chunk τ lower (more noise) so model re-denoises against fresh VL each call.
+    Only meaningful when trained with streaming_symmetric_j=True."""
+
+    streaming_mask_clean_end: bool = False
+    """If True, mask out per-position loss for positions clamped at τ ≈ noise_s (clean
+    end). Target velocity = actions - noise is uninformative when input is already clean.
+    Mirrors diffusion_policy's t=0 loss-mask, adapted for GR00T's opposite convention."""
+
+    # --- Second-gen sflow features ---
+    streaming_chunk_size_max: int = 1
+    """Max chunk_size for variable-chunk sflow training. >1 enables per-batch chunk_size ~ U[1..max].
+    The j-shift band auto-scales to 1 chunk τ when this is > 1 (= front chunk_size positions
+    can be clean at most, matching inference's inpaint width)."""
+
+    streaming_rtc_weight: float = 0.0
+    """Weight on the train-time RTC regime in the weighted regime mix. Front d positions
+    at τ=noise_s (clean clamp), rest at one scalar τ. Stack with mask_clean_end=True."""
+
+    streaming_rtc_d_max: int = 0
+    """Max d for train-time RTC regime. d ~ U[0, d_max] per sample."""
+
+    streaming_schedule_mode: str = "pir2"
+    """Path B schedule mode for streaming flow training/inference (regime 3).
+    'v0' = canonical staircase (d in divisors of T, scalar dt inference).
+    'v2' = piecewise-linear ramp (any d in [1, d_max], per-position dt inference).
+    See docs/path_b_schedule_viz.html sections 13 and 15."""
+
+    image_delay_max: int = 0
+    """Max image staleness in control ticks for async-VLM training. Requires the modality
+    config to expose multiple historical frames via video.delta_indices."""
+
+    image_delay_embed_dim: int = 0
+    """Embedding dim for the image delay (positional-embedding style, added to action_features).
+    0 = no embedding (model infers from obs); >0 = learnable embedding zero-init."""

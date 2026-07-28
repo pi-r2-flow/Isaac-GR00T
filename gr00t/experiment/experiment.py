@@ -223,7 +223,14 @@ def run(config: Config):
         save_only_model=config.training.save_only_model,
         fp16=config.training.fp16,
         bf16=config.training.bf16,
-        tf32=config.training.tf32,
+        # Auto-disable tf32 on pre-Ampere GPUs (e.g. Quadro RTX 6000 = Turing,
+        # compute_cap 7.5). HF's TrainingArguments rejects tf32=True there.
+        # Ampere (8.0+, A100/A5000/A6000) and Ada (8.9, RTX 6000 Ada/4090) keep tf32.
+        tf32=(
+            config.training.tf32
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] >= 8
+        ),
         gradient_checkpointing=config.training.gradient_checkpointing,
         optim=config.training.optim,
         dataloader_num_workers=config.training.dataloader_num_workers,
