@@ -69,6 +69,12 @@ class VLAStepData:
     )  # Optional embodiment tag for cross-embodiment training
     is_demonstration: bool = False  # Whether the step is a demonstration. If True, no loss should be computed for this step.
 
+    # Async-VLM training augmentation: image staleness d in control ticks. Set by
+    # extract_step_data when GR00T_IMAGE_DELAY_MAX env var is > 0 (training only).
+    # Loader has already shifted video indices by -d; processor just forwards this
+    # value into the batch as "image_delay" for the model's delay_embedding to read.
+    image_delay: int = 0
+
     # Flexible metadata that can be extended by users
     metadata: dict[str, Any] = field(default_factory=dict)
 

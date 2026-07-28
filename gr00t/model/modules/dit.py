@@ -65,10 +65,14 @@ class TimestepEncoder(nn.Module):
         self.timestep_embedder = TimestepEmbedding(in_channels=256, time_embed_dim=embedding_dim)
 
     def forward(self, timesteps):
+        # timesteps: (B,) → returns (B, D); (B, S) → returns (B, S, D)
         dtype = next(self.parameters()).dtype
+        if timesteps.dim() == 2:
+            B, S = timesteps.shape
+            proj = self.time_proj(timesteps.flatten()).to(dtype)
+            return self.timestep_embedder(proj).view(B, S, -1)
         timesteps_proj = self.time_proj(timesteps).to(dtype)
-        timesteps_emb = self.timestep_embedder(timesteps_proj)  # (N, D)
-        return timesteps_emb
+        return self.timestep_embedder(timesteps_proj)
 
 
 class AdaLayerNorm(nn.Module):
@@ -91,9 +95,13 @@ class AdaLayerNorm(nn.Module):
         x: torch.Tensor,
         temb: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        # temb: (B, D) → broadcast scale/shift across tokens, or (B, S, D) → per-token.
         temb = self.linear(self.silu(temb))
-        scale, shift = temb.chunk(2, dim=1)
-        x = self.norm(x) * (1 + scale[:, None]) + shift[:, None]
+        scale, shift = temb.chunk(2, dim=-1)
+        if scale.dim() == 3:
+            x = self.norm(x) * (1 + scale) + shift
+        else:
+            x = self.norm(x) * (1 + scale[:, None]) + shift[:, None]
         return x
 
 
@@ -326,10 +334,13 @@ class DiT(ModelMixin, ConfigMixin):
                 )
             all_hidden_states.append(hidden_states)
 
-        # Output processing
+        # Output processing — auto-detect 2D vs 3D temb (matches AdaLayerNorm).
         conditioning = temb
-        shift, scale = self.proj_out_1(F.silu(conditioning)).chunk(2, dim=1)
-        hidden_states = self.norm_out(hidden_states) * (1 + scale[:, None]) + shift[:, None]
+        shift, scale = self.proj_out_1(F.silu(conditioning)).chunk(2, dim=-1)
+        if scale.dim() == 3:
+            hidden_states = self.norm_out(hidden_states) * (1 + scale) + shift
+        else:
+            hidden_states = self.norm_out(hidden_states) * (1 + scale[:, None]) + shift[:, None]
         if return_all_hidden_states:
             return self.proj_out_2(hidden_states), all_hidden_states
         else:
@@ -404,10 +415,13 @@ class AlternateVLDiT(DiT):
                 )
             all_hidden_states.append(hidden_states)
 
-        # Output processing
+        # Output processing — auto-detect 2D vs 3D temb (matches AdaLayerNorm).
         conditioning = temb
-        shift, scale = self.proj_out_1(F.silu(conditioning)).chunk(2, dim=1)
-        hidden_states = self.norm_out(hidden_states) * (1 + scale[:, None]) + shift[:, None]
+        shift, scale = self.proj_out_1(F.silu(conditioning)).chunk(2, dim=-1)
+        if scale.dim() == 3:
+            hidden_states = self.norm_out(hidden_states) * (1 + scale) + shift
+        else:
+            hidden_states = self.norm_out(hidden_states) * (1 + scale[:, None]) + shift[:, None]
         if return_all_hidden_states:
             return self.proj_out_2(hidden_states), all_hidden_states
         else:

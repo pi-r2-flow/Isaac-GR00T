@@ -107,6 +107,38 @@ class Gr00tN1d7Config(PretrainedConfig):
     noise_beta_beta: float = 1.0
     noise_s: float = 0.999
     num_timestep_buckets: int = 1000
+    # Streaming (per-position TEDI) flow matching: each chunk position gets its own τ.
+    # Default off → existing single-τ behavior is preserved for old checkpoints.
+    # Defaults match the diffusion_policy sflow Leap recipe:
+    #   - constant 0.2 + chunk_wise 0.8 (linear/random off)
+    #   - num_chunks = -1 sentinel → use action_horizon (per-position τ ladder, chunk_size=1)
+    streaming: bool = False
+    streaming_constant_weight: float = 0.2
+    streaming_linear_weight: float = 0.0
+    streaming_random_weight: float = 0.0
+    streaming_chunk_wise_weight: float = 0.8
+    # Train-time RTC regime: front d positions at noise_s (clean), rest at one scalar τ. d ~ U[0, rtc_d_max] per sample.
+    # Stack into the regime-weight mix alongside constant/chunk_wise.
+    streaming_rtc_weight: float = 0.0
+    streaming_rtc_d_max: int = 0
+
+
+    streaming_num_chunks: int = -1  # K for chunk-wise regime. -1 = action_horizon (chunk_size=1).
+    streaming_symmetric_j: bool = False  # widen chunk-wise shift to ±delta (sees τ both above and below baseline)
+    streaming_j_range_max: int | None = None  # override shift half-range in bucket units; None = noise_s/K_eff
+    streaming_inference_j_shift: int = 0  # inference-time shift to lazy-init τ (bucket units). Positive → init front-chunk τ lower (more noise) so model re-denoises against the freshest VL each call. Only meaningful if trained with streaming_symmetric_j=True.
+    streaming_mask_clean_end: bool = False  # if True, mask out loss for per-position τ clamped at the clean end (τ ≈ noise_s). Mirrors diffusion_policy's t=0 loss-mask but for GR00T's opposite convention. Default off; turn on with symj+j_range_max to safely train "first few actions given as clean input" without inflated-loss gradient.
+    # Variable chunk_size (= max front-clean positions at inference). >1 enables per-batch chunk_size ~ U[1..max].
+    # j-shift auto-scales to 1 chunk's τ when this is > 1.
+    streaming_chunk_size_max: int = 1
+    # Path B schedule mode for streaming flow regime 3. canonical schedule
+    # (d in divisors of T); "v2" = piecewise-linear ramp (any d in [1, d_max], with
+    # per-position dt at inference). See docs/path_b_schedule_viz.html sec 13/15.
+    streaming_schedule_mode: str = "pir2"
+    # Async-VLM training: simulate image staleness. Per batch, draw d ~ U[0, image_delay_max] and use image[t-d].
+    # Optional learnable embedding adds 1 token of "how stale" info, injected like positional embedding.
+    image_delay_max: int = 0
+    image_delay_embed_dim: int = 0  # 0 = no embedding (model infers from obs); >0 = learnable embedding (added to action_features)
 
     # Training parameters
     tune_projector: bool = True

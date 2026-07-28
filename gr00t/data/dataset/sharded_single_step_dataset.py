@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -34,13 +35,33 @@ def extract_step_data(
 ) -> VLAStepData:
     step_data = {}
 
+    # Async-VLM training augmentation: sample image delay d once per step. Loader
+    # shifts video indices by -d (single-frame load at a randomly delayed position)
+    # instead of loading the full [-D_MAX..0] window and slicing later. Result:
+    # identical model input as the old design but with 1x memory pressure instead of
+    # D_MAX+1 x, so BS=768 fits on 8x A5000 (vs OOM at BS>=512 before).
+    image_delay_max = int(os.environ.get("GR00T_IMAGE_DELAY_MAX", "0"))
+    image_delay = (
+        int(np.random.randint(0, image_delay_max + 1)) if image_delay_max > 0 else 0
+    )
+
     # Extract data for each configured modality
     for modality, config in modality_configs.items():
         step_data[modality] = {}
-        # Sample timesteps according to delta indices configuration
-        indices_to_load = [step_index + delta_index for delta_index in config.delta_indices]
+        # Sample timesteps according to delta indices configuration. For video,
+        # shift step_index by -image_delay so the loaded frame is at position i-d.
+        step_index_for_modality = (
+            step_index - image_delay if modality == "video" else step_index
+        )
+        indices_to_load = [
+            step_index_for_modality + delta_index for delta_index in config.delta_indices
+        ]
         if allow_padding:
             indices_to_load = [max(0, min(idx, len(episode_data) - 1)) for idx in indices_to_load]
+        elif modality == "video" and image_delay > 0:
+            # Clamp video indices >= 0 for steps near the start where step_index - d
+            # would be negative. Capping at 0 (= first frame) is the natural choice.
+            indices_to_load = [max(0, idx) for idx in indices_to_load]
         for key in config.modality_keys:
             if f"{modality}.{key}" in episode_data.columns:
                 modality_data = episode_data[f"{modality}.{key}"].iloc[indices_to_load]
@@ -76,6 +97,7 @@ def extract_step_data(
         actions=action_data,
         text=text,
         embodiment=embodiment_tag,
+        image_delay=image_delay,
     )
     return vla_step_data
 

@@ -89,6 +89,27 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 state_dropout_prob=self.config.model.state_dropout_prob,
                 backbone_trainable_params_fp32=self.config.model.backbone_trainable_params_fp32,
                 load_bf16=self.config.model.load_bf16,
+                # Action chunk length + streaming knobs (local additions). Base checkpoint's
+                # config.json doesn't have these keys, so they'd silently default if not
+                # forwarded here. HF's from_pretrained passes named kwargs through to the
+                # config object, overriding any disk values.
+                action_horizon=self.config.model.action_horizon,
+                streaming=self.config.model.streaming,
+                streaming_num_chunks=self.config.model.streaming_num_chunks,
+                streaming_constant_weight=self.config.model.streaming_constant_weight,
+                streaming_linear_weight=self.config.model.streaming_linear_weight,
+                streaming_random_weight=self.config.model.streaming_random_weight,
+                streaming_chunk_wise_weight=self.config.model.streaming_chunk_wise_weight,
+                streaming_symmetric_j=self.config.model.streaming_symmetric_j,
+                streaming_j_range_max=self.config.model.streaming_j_range_max,
+                streaming_inference_j_shift=self.config.model.streaming_inference_j_shift,
+                streaming_mask_clean_end=self.config.model.streaming_mask_clean_end,
+                streaming_chunk_size_max=self.config.model.streaming_chunk_size_max,
+                streaming_rtc_weight=self.config.model.streaming_rtc_weight,
+                streaming_rtc_d_max=self.config.model.streaming_rtc_d_max,
+                streaming_schedule_mode=getattr(self.config.model, "streaming_schedule_mode", "pir2"),
+                image_delay_max=self.config.model.image_delay_max,
+                image_delay_embed_dim=self.config.model.image_delay_embed_dim,
                 transformers_loading_kwargs=self.transformers_loading_kwargs,
                 output_loading_info=True,
                 **self.transformers_loading_kwargs,
@@ -103,9 +124,20 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                     )
                 logging.info("mask_token not in checkpoint - initialized")
 
+            # delay_embedding is a new module (async-VLM training augmentation)
+            # that may not exist in older base ckpts. It's zero-initialized in
+            # the model constructor (gr00t_n1d7.py:103), so missing-from-ckpt is
+            # benign — the zero init means the model behaves identically to a
+            # no-delay-embedding setup at training start, then learns the embedding.
+            if any("delay_embedding" in key for key in missing_keys):
+                logging.info("delay_embedding not in checkpoint - zero-initialized")
+
             unexpected_keys = loading_info.get("unexpected_keys", [])
             mismatched_keys = loading_info.get("mismatched_keys", [])
-            other_missing = [k for k in missing_keys if "mask_token" not in k]
+            other_missing = [
+                k for k in missing_keys
+                if "mask_token" not in k and "delay_embedding" not in k
+            ]
             errors = []
             if other_missing:
                 errors.append(f"Missing keys ({len(other_missing)}): {other_missing}")
@@ -176,6 +208,8 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 exclude_state=self.model_config.exclude_state,
                 state_dropout_prob=self.model_config.state_dropout_prob,
                 use_mean_std=self.model_config.use_mean_std,
+                # Async-VLM training augmentation.
+                image_delay_max=self.model_config.image_delay_max,
                 **self.transformers_loading_kwargs,
             )
         else:
@@ -204,6 +238,11 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 exclude_state=self.model_config.exclude_state,
                 state_dropout_prob=self.model_config.state_dropout_prob,
                 use_mean_std=self.model_config.use_mean_std,
+                # Async-VLM training augmentation (image-delay sampling). When
+                # > 0 the processor samples d ~ U[0, image_delay_max] per sample
+                # and slices video to keep only the frame at offset -d, writing
+                # image_delay=d to the batch.
+                image_delay_max=self.model_config.image_delay_max,
                 transformers_loading_kwargs=self.transformers_loading_kwargs,
             )
 

@@ -95,6 +95,13 @@ class Gr00tN1d7ActionHead(nn.Module):
             self.position_embedding = nn.Embedding(config.max_seq_len, self.input_embedding_dim)
             nn.init.normal_(self.position_embedding.weight, mean=0.0, std=0.02)
 
+        # Async-VLM training: optional learnable embedding for image staleness in control ticks.
+        # Added to action_features (broadcast over T positions), same pattern as positional embedding.
+        # Zero-init so untrained model behaves identically to no-embedding case.
+        if config.image_delay_embed_dim > 0:
+            self.delay_embedding = nn.Embedding(config.image_delay_max + 1, self.input_embedding_dim)
+            nn.init.zeros_(self.delay_embedding.weight)
+
         # State dropout parameters
         self.state_dropout_prob = config.state_dropout_prob
 
@@ -158,12 +165,99 @@ class Gr00tN1d7ActionHead(nn.Module):
         sample = (1 - sample) * self.config.noise_s
         return sample
 
+    def sample_time_per_position(self, batch_size, device, dtype):
+        # Per-position τ for streaming (TEDI) flow training. Mirrors StreamingFlowPolicy
+        # regime mix: constant / linearly-increasing / random / chunk-wise / train-time RTC.
+        T = self.config.action_horizon
+        weights = torch.tensor([
+            self.config.streaming_constant_weight,
+            self.config.streaming_linear_weight,
+            self.config.streaming_random_weight,
+            self.config.streaming_chunk_wise_weight,
+            self.config.streaming_rtc_weight,
+        ], dtype=torch.float32)
+        regime = torch.multinomial(weights, num_samples=1).item()
+
+        eps = 0.0 # self.config.noise_s / self.config.num_timestep_buckets
+
+        if regime == 0:                                                       # constant: same τ for all T
+            t = self.beta_dist.sample([batch_size]).to(device, dtype=dtype)
+            t = (1 - t) * self.config.noise_s
+            return t.unsqueeze(1).expand(-1, T)
+        if regime == 1:                                                       # linearly increasing along chunk
+            raise NotImplementedError("Linearly increasing along chunk is not implemented")
+        if regime == 2:                                                       # random per position
+            raise NotImplementedError("Random per position is not implemented")
+        if regime == 4:                                                       # train-time RTC
+            # Per BATCH: pick d ∈ [0, rtc_d_max]. Front d positions at noise_s (clean clamp),
+            # rest at scalar τ sampled from the Beta distribution. Equivalent to flow training
+            # with random "front d clean actions as input" conditioning. Stacks with
+            # mask_clean_end=True so loss is masked at clamped positions.
+            d_max = max(self.config.streaming_rtc_d_max, 0)
+            d = int(torch.randint(0, d_max + 1, (1,)).item()) if d_max > 0 else 0
+            t_scalar = self.beta_dist.sample([batch_size]).to(device, dtype=dtype)
+            t_scalar = (1 - t_scalar) * self.config.noise_s                   # (B,)
+            t = t_scalar.unsqueeze(1).expand(-1, T).contiguous().clone()      # (B, T)
+            if d > 0:
+                t[:, :d] = self.config.noise_s
+            return t.clamp(min=eps, max=self.config.noise_s)
+        # regime 3: Path B schedule. Two modes selected by streaming_schedule_mode
+        # (config attr, default "v0"):
+        #   v0 = canonical staircase (d in divisors of T only)
+        #   v2 = piecewise-linear ramp (any integer d in [1, d_max])
+        # Both apply quarter-gap symj jitter for training robustness; endpoints exact
+        # half the time (when shift clamps), off by <= 0.25*gap otherwise.
+        # See docs/path_b_schedule_viz.html sections 13 (v0) and 15 (v2).
+        schedule_mode = getattr(self.config, "streaming_schedule_mode", "pir2")
+        d_max = max(self.config.streaming_chunk_size_max, 1)
+
+        if schedule_mode == "pir2":
+            # v2: sample d from any integer in [1, d_max] s.t. T-2d >= 1 (ramp width).
+            d_lo, d_hi = 1, min(d_max, (T - 1) // 2)
+            if d_hi < d_lo:
+                d_hi = d_lo
+            d = int(torch.randint(d_lo, d_hi + 1, (1,)).item())
+            D_ramp = T - 2 * d                                                       # ramp width
+            L = d                                                                    # clean prefix
+            p = torch.arange(T, device=device, dtype=dtype)
+            ramp_val = self.config.noise_s * (1.0 - (p - L + 0.5) / D_ramp)
+            tau_per_pos = torch.where(
+                p < L, torch.tensor(self.config.noise_s, device=device, dtype=dtype),
+                torch.where(p >= T - d, torch.tensor(0.0, device=device, dtype=dtype), ramp_val),
+            )
+            gap = self.config.noise_s / max(D_ramp, 1)
+        else:
+            raise NotImplementedError("v0 schedule is not supported anymore")
+            # v0: sample d from divisors of T.
+            valid_d = [d for d in range(1, min(d_max, T - 1) + 1) if T % d == 0]
+            if not valid_d:
+                valid_d = [1]
+            d = int(valid_d[torch.randint(0, len(valid_d), (1,)).item()])
+            M = T // d
+            chunk_idx = (torch.arange(T, device=device) // d).to(dtype=dtype)
+            if M > 1:
+                tau_per_pos = self.config.noise_s * (1.0 - chunk_idx / (M - 1))
+                gap = self.config.noise_s / (M - 1)
+            else:
+                tau_per_pos = torch.full((T,), self.config.noise_s, device=device, dtype=dtype)
+                gap = self.config.noise_s
+
+        # Quarter-gap symj jitter (both v0 and v2).
+        delta = 0.25 * gap
+        u = torch.rand(batch_size, 1, device=device, dtype=dtype)
+        shift = (2.0 * u - 1.0) * delta                                              # (B, 1)
+        tau = (tau_per_pos.unsqueeze(0) - shift).clamp(0, self.config.noise_s)       # (B, T)
+        return tau.contiguous()
+
     def process_backbone_output(self, backbone_output: BatchFeature) -> BatchFeature:
+        # Return a NEW BatchFeature instead of mutating ``backbone_output`` in
+        # place. Callers that cache backbone_output (decoupled inference) would
+        # otherwise see compounding vlln+self_attn applications across calls
+        # because the dict slot was being overwritten with each pass's output.
         backbone_features = backbone_output["backbone_features"]
         backbone_features = self.vlln(backbone_features)
         backbone_features = self.vl_self_attention(backbone_features)
-        backbone_output["backbone_features"] = backbone_features
-        return backbone_output
+        return BatchFeature(data={**backbone_output, "backbone_features": backbone_features})
 
     def forward(self, backbone_output: BatchFeature, action_input: BatchFeature) -> BatchFeature:
         """
@@ -214,15 +308,28 @@ class Gr00tN1d7ActionHead(nn.Module):
         # Embed noised action trajectory.
         actions = action_input.action
         noise = torch.randn(actions.shape, device=actions.device, dtype=actions.dtype)
-        t = self.sample_time(actions.shape[0], device=actions.device, dtype=actions.dtype)
-        t = t[:, None, None]  # shape (B,1,1) for broadcast
-
-        noisy_trajectory = (1 - t) * noise + t * actions
-        velocity = actions - noise
-
-        # Convert (continuous) t -> discrete if needed
-        t_discretized = (t[:, 0, 0] * self.num_timestep_buckets).long()
+        if self.config.streaming:
+            # Per-position τ: (B, T) → broadcast over action_dim for noising.
+            t_per_pos = self.sample_time_per_position(
+                actions.shape[0], device=actions.device, dtype=actions.dtype)
+            t_b = t_per_pos.unsqueeze(-1)                                           # (B, T, 1)
+            noisy_trajectory = (1 - t_b) * noise + t_b * actions
+            velocity = actions - noise
+            t_discretized = (t_per_pos * self.num_timestep_buckets).long()          # (B, T)
+        else:
+            t = self.sample_time(actions.shape[0], device=actions.device, dtype=actions.dtype)
+            t = t[:, None, None]
+            noisy_trajectory = (1 - t) * noise + t * actions
+            velocity = actions - noise
+            t_discretized = (t[:, 0, 0] * self.num_timestep_buckets).long()         # (B,)
         action_features = self.action_encoder(noisy_trajectory, t_discretized, embodiment_id)
+
+        # Optional async-VLM delay embedding (added to action_features, broadcast over T).
+        # At training, expect action_input.image_delay shape (B,) of long ticks ∈ [0, image_delay_max].
+        if hasattr(self, "delay_embedding") and "image_delay" in action_input:
+            d_idx = action_input["image_delay"].long().clamp_(0, self.config.image_delay_max)
+            delay_emb = self.delay_embedding(d_idx)                              # (B, hidden)
+            action_features = action_features + delay_emb.unsqueeze(1)            # broadcast over T
 
         # Maybe add position embedding.
         if self.config.add_pos_embed:
@@ -234,6 +341,15 @@ class Gr00tN1d7ActionHead(nn.Module):
         sa_embs = torch.cat((state_features, action_features), dim=1)
         vl_attn_mask = backbone_output.backbone_attention_mask
 
+        # DiT timestep: per-token in streaming mode (state slot τ=0, then per-position action τ).
+        # In single-τ mode, pass the (B,) scalar as before.
+        if self.config.streaming:
+            state_t = torch.zeros(t_discretized.shape[0], 1,
+                                  dtype=t_discretized.dtype, device=t_discretized.device)
+            dit_timestep = torch.cat([state_t, t_discretized], dim=1)               # (B, 1+T)
+        else:
+            dit_timestep = t_discretized                                            # (B,)
+
         if self.config.use_alternate_vl_dit:
             image_mask = backbone_output.image_mask
             backbone_attention_mask = backbone_output.backbone_attention_mask
@@ -241,7 +357,7 @@ class Gr00tN1d7ActionHead(nn.Module):
                 hidden_states=sa_embs,
                 encoder_hidden_states=vl_embeds,
                 encoder_attention_mask=vl_attn_mask,
-                timestep=t_discretized,
+                timestep=dit_timestep,
                 return_all_hidden_states=True,
                 image_mask=image_mask,
                 backbone_attention_mask=backbone_attention_mask,
@@ -251,7 +367,7 @@ class Gr00tN1d7ActionHead(nn.Module):
                 hidden_states=sa_embs,
                 encoder_hidden_states=vl_embeds,
                 encoder_attention_mask=vl_attn_mask,
-                timestep=t_discretized,
+                timestep=dit_timestep,
                 return_all_hidden_states=True,
             )
 
@@ -260,6 +376,12 @@ class Gr00tN1d7ActionHead(nn.Module):
 
         # Slice out only the action portion of pred and target.
         action_mask = action_input.action_mask
+        # Clean-end mask: positions clamped at τ ≈ noise_s contribute uninformative
+        # loss (target = actions - noise, model sees clean action → best output is 0).
+        if self.config.streaming and self.config.streaming_mask_clean_end and "t_per_pos" in locals():
+            eps_clean = self.config.noise_s / self.config.num_timestep_buckets
+            keep = (t_per_pos < self.config.noise_s - eps_clean).to(action_mask.dtype).unsqueeze(-1)
+            action_mask = action_mask * keep
         action_loss = F.mse_loss(pred_actions, velocity, reduction="none") * action_mask
         loss = action_loss.sum() / (action_mask.sum() + 1e-6)
 
@@ -317,6 +439,7 @@ class Gr00tN1d7ActionHead(nn.Module):
         backbone_output: BatchFeature,
         action_input: BatchFeature,
         options: dict[str, Any] | None = None,
+        force_nonstreaming: bool = False,
     ) -> BatchFeature:
         """
         Generate actions using the flow matching diffusion process.
@@ -326,8 +449,23 @@ class Gr00tN1d7ActionHead(nn.Module):
             state_features: [B, state_horizon, input_embedding_dim]
             embodiment_id: [B] (embodiment IDs)
             backbone_output: Output from the backbone model
+            force_nonstreaming: when True, skips the streaming-inference branch even on a
+                streaming-trained checkpoint. Used by warm-start (seed_streaming_buffer)
+                to produce a clean chunk via the model's flow-trained capability (sflow
+                training mix includes the constant-τ regime).
         """
         vl_embeds = backbone_features
+
+        # Streaming (per-position TEDI) inference: stateful rolling buffer across calls.
+        # Falls back to the original lockstep loop when streaming=False.
+        # Runtime override via options["force_nonstreaming"] — needed for RTC ckpts
+        # which set config.streaming=True at training (just to enable per-position τ)
+        # but want non-streaming flow inference + RTC inpaint at deploy.
+        if options is not None and options.get("force_nonstreaming", False):
+            force_nonstreaming = True
+        if self.config.streaming and not force_nonstreaming:
+            return self._streaming_inference(
+                vl_embeds, state_features, embodiment_id, backbone_output, options)
 
         # Set initial actions as the sampled noise.
         batch_size = vl_embeds.shape[0]
@@ -338,10 +476,28 @@ class Gr00tN1d7ActionHead(nn.Module):
             device=device,
         )
 
-        dt = 1.0 / self.num_inference_timesteps
+        # Per-request override of denoising steps via options dict (for ODE-step ablations).
+        n_steps = self.num_inference_timesteps
+        if options is not None and "num_inference_timesteps" in options:
+            n_steps = int(options["num_inference_timesteps"])
+        dt = 1.0 / n_steps
         vel_strength = torch.ones_like(actions)
 
-        if "action" in action_input:
+        # Train-time RTC deployment path: simpler than paper RTC.
+        # Client supplies options["inpaint"] = (d, max_action_dim) clean actions
+        # (already normalized + padded by _maybe_inject_inpaint server-side).
+        # Front d positions = inpaint, hard-frozen (vel_strength=0) throughout the
+        # substep loop. No exponential ramp. Matches train-time RTC training
+        # distribution (front d at noise_s with clean actions, rest at scalar τ).
+        if options is not None and "inpaint" in options:
+            inp = torch.as_tensor(options["inpaint"], device=device, dtype=actions.dtype)
+            if inp.ndim == 2:
+                inp = inp.unsqueeze(0)                # (B, d, A)
+            d = inp.shape[1]
+            actions[:, :d, :] = inp[:, :d, :]
+            vel_strength[:, :d, :] = 0.0
+        elif "action" in action_input:
+            raise NotImplementedError("Test time RTC is not supported anymore")
             # If action in input when doing get action, it means we want to use RTC.
             # action_horizon is the action horizon of the input action.
             # rtc_overlap_steps is the number of steps to overlap with the previous action chunks.
@@ -379,16 +535,78 @@ class Gr00tN1d7ActionHead(nn.Module):
                 :,
             ] = ramp[None, :, None].to(device)
 
+        # If train-time-RTC inpaint is on, the front d positions should be
+        # encoded at τ=noise_s (= max bucket) while the rest evolve at scalar τ
+        # — matches the sample_time_per_position regime 4 training distribution.
+        # Without this, the encoder broadcasts the scalar t across all positions
+        # and the model can't distinguish the clean front from the noisy back.
+        inpaint_d = 0
+        if options is not None and "inpaint" in options:
+            inpaint_d = int(options.get("action_horizon",
+                                        torch.as_tensor(options["inpaint"]).shape[-2]))
+
+        # inpaint_schedule: "scalar" (Config 2 RTC-style: rest at flat scalar τ)
+        # OR "staircase" (Config 3 chunk-wise-style: rest at staircase per sub-chunk).
+        # Default scalar for backward compat / Config 2 RTC.
+        inpaint_schedule = "scalar"
+        if options is not None and "inpaint_schedule" in options:
+            inpaint_schedule = str(options["inpaint_schedule"])
+
+        T_pos = actions.shape[1]
+        # Precompute staircase offset for rest of positions when staircase mode
+        # is on. Sub-chunk length = inpaint_d. Sub-chunk k starts at τ = noise_s
+        # * (K-k)/K where K = T/d. So position p in sub-chunk k = ceil(p/d) has
+        # offset = (K-k)/K - 1 from noise_s (= -k/K).
+        staircase_offset = None    # per-position bucket OFFSET from current global t_discretized
+        if inpaint_schedule == "staircase" and inpaint_d > 0:
+            # v0: assumes inpaint_d divides T_pos so K = T_pos/inpaint_d is integer (no partial SC).
+            # tau* = noise_s * (M-1-chunk_idx)/(M-1) where M = K. So offset = (K-1-chunk_idx)/(K-1).
+            # This matches training (regime 3), endpoints pinned at 0 (back) and noise_s (front).
+            K = max(1, (T_pos + inpaint_d - 1) // inpaint_d)
+            position_to_chunk = torch.arange(T_pos, device=device) // inpaint_d   # (T_pos,)
+            position_to_chunk = position_to_chunk.clamp(max=K - 1)
+            # Bucket offset: how many buckets ABOVE the current global t for each position.
+            denom = max(K - 1, 1)                                                 # K=1 -> all clean
+            staircase_offset = (
+                (K - 1 - position_to_chunk).float() / denom * (self.num_timestep_buckets - 1)
+            ).long()                                                              # (T_pos,)
+
         # Run denoising steps.
-        for t in range(self.num_inference_timesteps):
-            t_cont = t / float(self.num_inference_timesteps)  # e.g. goes 0, 1/N, 2/N, ...
+        for t in range(n_steps):
+            t_cont = t / float(n_steps)  # e.g. goes 0, 1/N, 2/N, ...
             t_discretized = int(t_cont * self.num_timestep_buckets)
 
             # Embed noised action trajectory.
-            timesteps_tensor = torch.full(
-                size=(batch_size,), fill_value=t_discretized, device=device
-            )
+            if inpaint_d > 0:
+                # Per-position τ: front d at noise_s (last bucket), rest at global scalar
+                # (or staircase offset, for Config 3 chunk-wise-style).
+                # action_encoder takes (B, T); DiT takes (B, 1+T) with state_t=0 at pos 0.
+                action_ts = torch.full(
+                    size=(batch_size, T_pos), fill_value=t_discretized,
+                    device=device, dtype=torch.long,
+                )
+                if staircase_offset is not None:
+                    # Add per-position staircase offset (positions in deeper sub-chunks
+                    # get earlier τ values).
+                    action_ts = action_ts + staircase_offset.unsqueeze(0)
+                action_ts[:, :inpaint_d] = self.num_timestep_buckets - 1
+                action_ts = action_ts.clamp(0, self.num_timestep_buckets - 1)
+                state_t = torch.zeros(batch_size, 1, dtype=action_ts.dtype, device=device)
+                dit_ts = torch.cat([state_t, action_ts], dim=1)                     # (B, 1+T)
+                timesteps_tensor = action_ts
+            else:
+                timesteps_tensor = torch.full(
+                    size=(batch_size,), fill_value=t_discretized, device=device,
+                )
+                dit_ts = timesteps_tensor
             action_features = self.action_encoder(actions, timesteps_tensor, embodiment_id)
+            # Async-VLM delay embedding (broadcast over T, same pattern as positional embedding).
+            if hasattr(self, "delay_embedding") and options is not None and "image_delay" in options:
+                d = int(options["image_delay"])
+                d = max(0, min(d, self.config.image_delay_max))
+                d_t = torch.tensor([d], device=device, dtype=torch.long)
+                delay_emb = self.delay_embedding(d_t).expand(batch_size, -1)        # (B, hidden)
+                action_features = action_features + delay_emb.unsqueeze(1)
             # Add position embedding.
             if self.config.add_pos_embed:
                 pos_ids = torch.arange(action_features.shape[1], dtype=torch.long, device=device)
@@ -403,7 +621,7 @@ class Gr00tN1d7ActionHead(nn.Module):
                 model_output = self.model(
                     hidden_states=sa_embs,
                     encoder_hidden_states=vl_embeds,
-                    timestep=timesteps_tensor,
+                    timestep=dit_ts,
                     image_mask=backbone_output.image_mask,
                     backbone_attention_mask=backbone_output.backbone_attention_mask,
                 )
@@ -411,7 +629,7 @@ class Gr00tN1d7ActionHead(nn.Module):
                 model_output = self.model(
                     hidden_states=sa_embs,
                     encoder_hidden_states=vl_embeds,
-                    timestep=timesteps_tensor,
+                    timestep=dit_ts,
                 )
             pred = self.action_decoder(model_output, embodiment_id)
 
@@ -428,12 +646,293 @@ class Gr00tN1d7ActionHead(nn.Module):
             }
         )
 
+    def reset_streaming_buffer(self):
+        """Reset the rolling buffer between episodes (streaming inference only)."""
+        self._stream_buf = None
+        self._stream_buf_t = None
+
+    @torch.no_grad()
+    def seed_streaming_buffer(self, clean_chunk: torch.Tensor, slide_steps: int | None = None):
+        """Initialize the rolling streaming buffer at the on-manifold point for each
+        position's init τ, using a clean chunk as the target. Schedule shape matches
+        streaming_schedule_mode (pir2 ramp), mirroring training distribution
+        and _streaming_inference cold-init (lines 718-737).
+            buf_i = (1 - ratio_i) * noise_i + ratio_i * clean_chunk_i
+        where ratio_i = t_init[i] / noise_s. Front d slots = clean, back d slots = noise.
+
+        Args:
+            clean_chunk: (B, T, action_dim) NORMALIZED + PADDED actions, in the same
+                convention as _stream_buf and action_head outputs. Typically obtained
+                from model.action_head.get_action(...)["action_pred"], or from
+                state_action_processor.apply_action + manual zero-pad to action_dim.
+                Do NOT pass raw joint angles — buf would be off-manifold and the next
+                streaming call would emit garbage. Soft-checked below.
+            slide_steps: (optional) sub-chunk size d for the cycle close shape. Falls
+                back to streaming_num_chunks-derived chunk_size if None — that fallback
+                is d=1 for ckpts with streaming_num_chunks=-1, which is a train-test
+                mismatch for v2 ckpts deployed at d=5 or 10. Always pass explicitly
+                in production.
+        """
+        assert clean_chunk.ndim == 3, (
+            f"clean_chunk must be (B, T, A), got shape {tuple(clean_chunk.shape)}"
+        )
+        assert clean_chunk.shape[-1] == self.action_dim, (
+            f"clean_chunk action_dim={clean_chunk.shape[-1]} != model.action_dim={self.action_dim}; "
+            "did you forget to pad to max_action_dim? See processor.__call__ for the pad pattern."
+        )
+        assert clean_chunk.shape[1] == self.config.action_horizon, (
+            f"clean_chunk T={clean_chunk.shape[1]} != model.action_horizon={self.config.action_horizon}"
+        )
+        # Soft sanity: normalized actions live in roughly [-3, 3]. Raw joint angles
+        # are typically [-pi, pi] for arm + [0, 1.5] for gripper — both can exceed
+        # this loose threshold. Warn (not fail) to avoid breaking legitimate edge cases.
+        max_abs = float(clean_chunk.abs().max())
+        if max_abs > 10.0:
+            import warnings
+            warnings.warn(
+                f"seed_streaming_buffer: clean_chunk |max|={max_abs:.2f} > 10. This often "
+                "indicates raw (unnormalized) actions. The buffer holds normalized values; "
+                "pass model.action_head.get_action(...)[\"action_pred\"] or normalize via "
+                "state_action_processor.apply_action first.",
+                RuntimeWarning,
+            )
+        B, T, A = clean_chunk.shape
+        device = clean_chunk.device
+        dtype = clean_chunk.dtype
+        if slide_steps is None:
+            K = self.config.streaming_num_chunks if self.config.streaming_num_chunks > 0 else T
+            slide_steps = max(T // max(K, 1), 1)
+        slide_steps = max(1, min(int(slide_steps), T))
+
+        schedule_mode = getattr(self.config, "streaming_schedule_mode", "pir2")
+        if schedule_mode == "pir2":
+            # v2 ramp: front L=d clean, middle ramp width D_ramp=T-2d, tail d pure noise.
+            D_ramp = max(T - 2 * slide_steps, 1)
+            L = slide_steps
+            p = torch.arange(T, device=device, dtype=dtype)
+            ramp_val = self.config.noise_s * (1.0 - (p - L + 0.5) / D_ramp)
+            t_init = torch.where(
+                p < L, torch.tensor(self.config.noise_s, device=device, dtype=dtype),
+                torch.where(p >= T - slide_steps,
+                            torch.tensor(0.0, device=device, dtype=dtype),
+                            ramp_val),
+            )
+        else:
+            # v0 staircase: M = T/d sub-chunks with gap = noise_s/(M-1), endpoints exact.
+            M = max(T // slide_steps, 1)
+            chunk_idx = (torch.arange(T, device=device) // slide_steps).clamp(max=M - 1).to(dtype)
+            if M > 1:
+                t_init = self.config.noise_s * (1.0 - chunk_idx / (M - 1))
+            else:
+                t_init = torch.full((T,), self.config.noise_s, device=device, dtype=dtype)
+        ratio = (t_init / self.config.noise_s).unsqueeze(-1)             # (T, 1)
+        noise = torch.randn_like(clean_chunk) # * 0.0
+        self._stream_buf = (1.0 - ratio) * noise + ratio * clean_chunk
+        self._stream_buf_t = t_init.unsqueeze(0).expand(B, -1).contiguous()
+
+    @torch.no_grad()
+    def _streaming_inference(
+        self, vl_embeds, state_features, embodiment_id, backbone_output, options=None
+    ) -> BatchFeature:
+        """Mode 3 — rolling-buffer streaming inference. Per-position τ; emit cleanest-front
+        each call, slide buffer, append fresh noise at back. Stateful across calls within
+        an episode; call `reset_streaming_buffer()` between episodes.
+
+        v0 Path B inpaint: client passes options['action'] = d clean actions just sent to
+        robot during the previous inference window. Server clamps front d of post-slide
+        buffer to those actions at τ=noise_s, so next call's front d sub-chunk is clean.
+        Cycle close: M = T/d sub-chunks with gap = noise_s/(M-1), boundaries exact.
+        See docs/path_b_schedule_viz.html section 13 for the schedule derivation."""
+        B = vl_embeds.shape[0]
+        device = vl_embeds.device
+        dtype = vl_embeds.dtype
+        T = self.config.action_horizon
+        A = self.action_dim
+        n_buckets = self.config.num_timestep_buckets
+        n_steps = self.num_inference_timesteps
+        if options is not None and "num_inference_timesteps" in options:
+            n_steps = int(options["num_inference_timesteps"])
+        dt = self.config.noise_s / n_steps
+
+        # v0 sub-chunk size: client specifies via slide_steps (= deployed d). Defaults to
+        # chunk_size derived from streaming_num_chunks for backward compat.
+        K_chunks = self.config.streaming_num_chunks if self.config.streaming_num_chunks > 0 else T
+        slide_steps = max(T // max(K_chunks, 1), 1)
+        
+        assert options is not None and "slide_steps" in options, "slide_steps must be provided"
+        
+        if options is not None and "slide_steps" in options:
+            slide_steps = max(1, min(int(options["slide_steps"]), T))
+        M = max(T // slide_steps, 1)                                                # num sub-chunks for v0
+
+        # Lazy-init / re-init buffer on episode reset or batch-size change.
+        buf = getattr(self, "_stream_buf", None)
+        schedule_mode = getattr(self.config, "streaming_schedule_mode", "pir2")
+        if buf is None or buf.shape[0] != B or buf.shape[1] != T:
+            raise NotImplementedError("you should have it since you run seed_streaming_buffer before this call")
+            # Cold init: schedule shape per streaming_schedule_mode (pir2 ramp).
+            # Matches training (sample_time_per_position regime 3) at the deterministic mean.
+            if schedule_mode == "pir2":
+                # v2 ramp: clean prefix L=slide_steps, ramp width D_ramp=T-2*slide_steps,
+                # noise suffix slide_steps. Endpoints exact (front=noise_s, back=0).
+                D_ramp = max(T - 2 * slide_steps, 1)
+                L = slide_steps
+                p = torch.arange(T, device=device, dtype=dtype)
+                ramp_val = self.config.noise_s * (1.0 - (p - L + 0.5) / D_ramp)
+                t_init = torch.where(
+                    p < L, torch.tensor(self.config.noise_s, device=device, dtype=dtype),
+                    torch.where(p >= T - slide_steps,
+                                torch.tensor(0.0, device=device, dtype=dtype),
+                                ramp_val),
+                )
+            else:
+                assert NotImplementedError("v0 schedule is not supported anymore")
+                # v0 staircase.
+                chunk_idx = (torch.arange(T, device=device) // slide_steps).clamp(max=M - 1).to(dtype)
+                if M > 1:
+                    t_init = self.config.noise_s * (1.0 - chunk_idx / (M - 1))
+                else:
+                    t_init = torch.full((T,), self.config.noise_s, device=device, dtype=dtype)
+            t_init = t_init.unsqueeze(0).expand(B, -1).contiguous()                 # (B, T)
+            noise = torch.randn(B, T, A, device=device, dtype=dtype)
+            self._stream_buf = (1.0 - t_init.unsqueeze(-1) / self.config.noise_s) * noise
+            self._stream_buf_t = t_init
+
+        # v0 Path B inpaint applied POST-slide at end of call (see line ~795). The
+        # cold-init path above seeds front d at τ=noise_s with action value=0 (no real
+        # actions yet); cold-start callers should use seed_streaming_buffer(clean_chunk,
+        # slide_steps=d) instead of relying on lazy init to seed actual robot state.
+
+        # Two iteration modes:
+        # 1) Default ("denoise-until-clean"): while-loop runs until min(t[front_chunk]) >=
+        #    noise_s - dt/2. Variable iter count depending on buffer state.
+        # 2) Override (options["num_inference_steps_per_call"] = K): for-loop runs exactly K
+        #    iterations regardless of buffer state. Mirrors diffusion_policy's
+        #    num_inference_steps_per_call semantic — useful for fixed-cost-per-call sweeps
+        #    and for the "1 big step per emitted action" mode.
+        #
+        # v2 ramp REQUIRES the explicit substeps override. The default while-loop checks
+        # buf_t[:, :slide_steps].min() < threshold, but for v2 the front d positions are
+        # pinned at τ=noise_s with dt_per_pos[:, :d] = 0 (target == actual), so the loop
+        # exits immediately with zero substeps. Default to K = nfe // (T/d - 1) so a v2
+        # caller that forgets to set K still does roughly the matched-budget denoising.
+        substeps_per_call = 1
+        if options is not None and "num_inference_steps_per_call" in options:
+            substeps_per_call = int(options["num_inference_steps_per_call"])
+        # if schedule_mode == "pir2" and substeps_per_call is None:
+        #     num_emits = max(T // max(slide_steps, 1) - 1, 1)
+        #     substeps_per_call = max(1, n_steps // num_emits)
+
+        # For v2: precompute per-position dt for cycle close. dt[p] = target[p] - actual[p].
+        # target[p] = noise_s for emit positions (p < slide_steps), else target_full[p-slide_steps].
+        # Split across substeps so total advance = target - actual.
+        dt_per_pos = None
+        if schedule_mode == "pir2":
+            D_ramp = max(T - 2 * slide_steps, 1)
+            L = slide_steps
+            p_idx = torch.arange(T, device=device, dtype=dtype)
+            ramp_val = self.config.noise_s * (1.0 - (p_idx - L + 0.5) / D_ramp)
+            target_full = torch.where(
+                p_idx < L, torch.tensor(self.config.noise_s, device=device, dtype=dtype),
+                torch.where(p_idx >= T - slide_steps,
+                            torch.tensor(0.0, device=device, dtype=dtype),
+                            ramp_val),
+            )
+            target_per_p = torch.cat([
+                torch.full((slide_steps,), self.config.noise_s, device=device, dtype=dtype),
+                target_full[:T - slide_steps],
+            ])                                                                       # (T,)
+            n_substeps = max(substeps_per_call if substeps_per_call is not None else 1, 1)
+            dt_total = (target_per_p.unsqueeze(0) - self._stream_buf_t).clamp(min=0) # (B, T)
+            dt_per_pos = dt_total / n_substeps                                       # (B, T) per-substep
+
+        def _one_denoise_step():
+            t_disc = (self._stream_buf_t / self.config.noise_s * n_buckets).long().clamp(0, n_buckets - 1)
+            action_features = self.action_encoder(self._stream_buf, t_disc, embodiment_id)
+            # Async-VLM delay embedding (broadcast over T, same as positional embedding).
+            if hasattr(self, "delay_embedding") and options is not None and "image_delay" in options:
+                d = int(options["image_delay"])
+                d = max(0, min(d, self.config.image_delay_max))
+                d_t = torch.tensor([d], device=device, dtype=torch.long)
+                delay_emb = self.delay_embedding(d_t).expand(B, -1)
+                action_features = action_features + delay_emb.unsqueeze(1)
+            if self.config.add_pos_embed:
+                pos_ids = torch.arange(T, dtype=torch.long, device=device)
+                action_features = action_features + self.position_embedding(pos_ids).unsqueeze(0)
+            sa_embs = torch.cat((state_features, action_features), dim=1)
+            state_t = torch.zeros(B, 1, dtype=t_disc.dtype, device=device)
+            dit_t = torch.cat([state_t, t_disc], dim=1)                                  # (B, 1+T)
+
+            if self.config.use_alternate_vl_dit:
+                model_output = self.model(
+                    hidden_states=sa_embs, encoder_hidden_states=vl_embeds, timestep=dit_t,
+                    image_mask=backbone_output.image_mask,
+                    backbone_attention_mask=backbone_output.backbone_attention_mask,
+                )
+            else:
+                model_output = self.model(
+                    hidden_states=sa_embs, encoder_hidden_states=vl_embeds, timestep=dit_t)
+            pred = self.action_decoder(model_output, embodiment_id)
+            velocity = pred[:, -T:]
+            if dt_per_pos is not None:
+                # v2: per-position dt for cycle close. dt_per_pos already zero at clamped
+                # positions (target == actual), so no separate mask needed.
+                step = dt_per_pos.to(velocity.dtype)                                  # (B, T)
+                self._stream_buf = self._stream_buf + step.unsqueeze(-1) * velocity
+                self._stream_buf_t = self._stream_buf_t + step
+            else:
+                # v0: scalar dt + mask (clamped positions excluded).
+                keep = (self._stream_buf_t < self.config.noise_s).to(velocity.dtype)  # (B, T)
+                self._stream_buf = self._stream_buf + keep.unsqueeze(-1) * dt * velocity
+                self._stream_buf_t = self._stream_buf_t + keep * dt
+
+        if substeps_per_call is not None:
+            for _ in range(substeps_per_call):
+                _one_denoise_step()
+        else:
+            raise NotImplementedError("v0 schedule is not supported anymore")
+            threshold = self.config.noise_s - dt * 0.5
+            while self._stream_buf_t[:, :slide_steps].min() < threshold:
+                _one_denoise_step()
+
+        # Snapshot before sliding (return the full buffer; caller uses front n_action_steps).
+        action_pred = self._stream_buf.clone()
+
+        # FIFO: drop front slide_steps, append fresh noise at back at τ=0 (v0 pure noise).
+        new_noise = torch.randn(B, slide_steps, A, device=device, dtype=dtype) #* 0.0
+        new_t = torch.zeros(B, slide_steps, device=device, dtype=dtype)
+        self._stream_buf = torch.cat([self._stream_buf[:, slide_steps:], new_noise], dim=1)
+        self._stream_buf_t = torch.cat([self._stream_buf_t[:, slide_steps:], new_t], dim=1)
+
+        # Latency-aware inpaint: client passes the actions actually sent to the robot
+        # over the inference window via options["inpaint"]. Overwrite the front N slots so
+        # next call's denoising conditions on them as clean (τ=noise_s). Matches the
+        # training-time clean-front distribution (mask_clean_end + symj j-shift). Shares
+        # the canonical inpaint key used by Path A (train-time RTC) — server routes
+        # on force_nonstreaming to pick the flow loop vs this streaming branch.
+        if options is not None and "inpaint" in options:
+            raise NotImplementedError("inpaint is not supported here")
+            prev = torch.as_tensor(options["inpaint"], device=device, dtype=dtype)
+            if prev.ndim == 2:
+                 g = prev.unsqueeze(0)  # (B, N, A)
+            N = min(prev.shape[1], T)
+            if N > 0:
+                self._stream_buf[:, :N, :] = prev[:, :N, :]
+                self._stream_buf_t[:, :N] = self.config.noise_s
+
+        return BatchFeature(data={
+            "action_pred": action_pred,
+            "backbone_features": vl_embeds,
+            "state_features": state_features,
+        })
+
     @torch.no_grad()
     def get_action(
         self,
         backbone_output: BatchFeature,
         action_input: BatchFeature,
         options: dict[str, Any] | None = None,
+        
     ) -> BatchFeature:
         """
         Generate actions using the flow matching diffusion process.
@@ -598,6 +1097,54 @@ class Gr00tN1d7(PreTrainedModel):
         action_outputs = self.action_head.get_action(backbone_outputs, action_inputs, options)
 
         return action_outputs
+
+    def forward_vlm(self, inputs: dict) -> BatchFeature:
+        """Run only the VLM backbone. Output is cacheable as long as
+        (images, language) don't change. State/action fields are ignored."""
+        backbone_inputs, _ = self.prepare_input(inputs)
+        return self.backbone(backbone_inputs)
+
+    def forward_dit(
+        self,
+        backbone_outputs: BatchFeature,
+        inputs: dict,
+        options: dict[str, Any] | None = None,
+    ) -> BatchFeature:
+        """Run only the action head given a previously-computed backbone output.
+        `options` carries RTC params (action, rtc_overlap_steps, ...) when used."""
+        _, action_inputs = self.prepare_input(inputs)
+        return self.action_head.get_action(backbone_outputs, action_inputs, options)
+
+    def forward_dit_action_only(
+        self,
+        backbone_outputs: BatchFeature,
+        action_inputs_dict: dict,
+        options: dict[str, Any] | None = None,
+    ) -> BatchFeature:
+        """Fast-path variant of ``forward_dit`` that skips ``prepare_input`` —
+        ``action_inputs_dict`` must already contain the fields the action head
+        needs (``state``, ``embodiment_id``, optionally ``action`` for RTC),
+        on the correct device and dtype.
+
+        Used by the decoupled cached path when the client sends a state-only
+        observation: the processor's ``process_state_only`` builds the dict
+        directly, bypassing image transforms and tokenization.
+        """
+        # Promote to BatchFeature (action_head.get_action accesses .state etc.).
+        # Move tensors to model device + cast floats to compute dtype.
+        device = self.device
+        dtype = self.dtype
+
+        def _to_device(x):
+            if isinstance(x, torch.Tensor):
+                if torch.is_floating_point(x):
+                    return x.to(device=device, dtype=dtype)
+                return x.to(device=device)
+            return x
+
+        prepared = {k: _to_device(v) for k, v in action_inputs_dict.items()}
+        action_inputs = BatchFeature(data=prepared)
+        return self.action_head.get_action(backbone_outputs, action_inputs, options)
 
     @property
     def device(self):

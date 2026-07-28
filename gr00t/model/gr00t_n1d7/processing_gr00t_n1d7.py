@@ -170,6 +170,13 @@ class Gr00tN1d7Processor(BaseProcessor):
         use_mean_std: bool = False,
         # Backward-compat params (stored but not actively used)
         letter_box_transform: bool = False,
+        # Async-VLM training augmentation. Stored for backwards-compat with
+        # setup.py but no longer actively used here: the d-sampling lives in
+        # extract_step_data (sharded_single_step_dataset.py), which shifts the
+        # video index by -d and attaches d to VLAStepData.image_delay. This
+        # processor just reads content.image_delay and forwards it into the
+        # batch. The model side gates delay_embedding on its own config flag.
+        image_delay_max: int = 0,
     ):
         self.modality_configs = parse_modality_configs(modality_configs)
 
@@ -205,6 +212,9 @@ class Gr00tN1d7Processor(BaseProcessor):
         self.max_state_dim = max_state_dim
         self.max_action_dim = max_action_dim
         self.max_action_horizon = max_action_horizon
+
+        # Async-VLM augmentation.
+        self.image_delay_max = int(image_delay_max)
 
         # Save image processing settings
         self.image_crop_size = image_crop_size
@@ -287,6 +297,45 @@ class Gr00tN1d7Processor(BaseProcessor):
             self.action_dim[embodiment_tag] = self.state_action_processor.get_action_dim(
                 embodiment_tag
             )
+
+    def process_state_only(
+        self,
+        state_data: dict[str, np.ndarray],
+        embodiment_tag: EmbodimentTag,
+    ) -> dict[str, Any]:
+        """State-only fast path for the decoupled cached inference loop.
+
+        Mirrors the state branch of ``__call__`` — normalize via
+        StateActionProcessor, concat across modality keys, pad to
+        ``max_state_dim``, cast to default dtype — and skips image transforms
+        and tokenization entirely. Output is a dict that ``action_head.get_action``
+        consumes directly (it needs only ``state`` and ``embodiment_id``).
+
+        Saves ~3-4 ms / call on the cached path vs running the full processor.
+        """
+        norm_state_dict, _ = self.state_action_processor.apply(
+            state=state_data,
+            action={},
+            embodiment_tag=embodiment_tag.value,
+        )
+        state_keys = self.modality_configs[embodiment_tag.value]["state"].modality_keys
+        normalized_states = torch.cat(
+            [torch.from_numpy(norm_state_dict[key]) for key in state_keys], dim=-1,
+        )
+        normalized_states = torch.cat(
+            [
+                normalized_states,
+                torch.zeros(
+                    normalized_states.shape[0],
+                    self.max_state_dim - normalized_states.shape[1],
+                ),
+            ],
+            dim=-1,
+        )
+        return {
+            "state": normalized_states.to(torch.get_default_dtype()),
+            "embodiment_id": self.embodiment_id_mapping[embodiment_tag.value],
+        }
 
     def decode_action(
         self,
@@ -580,6 +629,13 @@ class Gr00tN1d7Processor(BaseProcessor):
         else:
             language = content.text
 
+        # Async-VLM image-delay augmentation. The dataset's extract_step_data has
+        # already sampled d and loaded a single frame at position step_index - d
+        # (see sharded_single_step_dataset.py); the value of d is on content.image_delay.
+        # The processor just forwards it into the batch so the action head's
+        # delay_embedding can condition on it. No slicing needed here.
+        image_delay_value = int(getattr(content, "image_delay", 0))
+
         vlm_inputs = self._get_vlm_inputs(
             image_keys=image_keys,
             images=content.images,
@@ -597,6 +653,12 @@ class Gr00tN1d7Processor(BaseProcessor):
         transformed_inputs.update(vlm_inputs)
         if action_mask is not None:
             transformed_inputs["action_mask"] = action_mask
+        # Async-VLM: per-sample image_delay scalar (long). Always present so the
+        # collator stacks into a (B,) tensor consistently; the action head's
+        # delay_embedding only reads it when self.config.image_delay_embed_dim > 0
+        # (= delay_embedding module exists). Value is the sampled d for training,
+        # 0 for eval / non-augmented case.
+        transformed_inputs["image_delay"] = torch.tensor(image_delay_value, dtype=torch.long)
         transformed_inputs["embodiment_id"] = self.embodiment_id_mapping[embodiment_tag.value]
         return transformed_inputs
 
@@ -758,6 +820,12 @@ class Gr00tN1d7Processor(BaseProcessor):
                 "use_mean_std",
                 "model_name",
                 "model_type",
+                # Local addition: allow training to override these when the
+                # finetune action_horizon / state_dim / action_dim differs from
+                # the base checkpoint's saved values.
+                "max_action_horizon",
+                "max_state_dim",
+                "max_action_dim",
             ]
             for key in override_keys:
                 if key in kwargs:
